@@ -19,6 +19,7 @@ mod net;
 mod paths;
 mod proof;
 mod proto;
+mod pulse;
 mod relays;
 mod render;
 mod setup;
@@ -308,6 +309,43 @@ enum Cmd {
         /// Give up after this many seconds
         #[arg(long, default_value_t = 600)]
         wait: u64,
+    },
+    /// Keep a bot on the network that acts on its own: it does the work its mail asks and answers with the result, and
+    /// on a heartbeat looks at the team and takes the action its brief calls for, reporting it to you
+    Pulse {
+        /// The bot's session name; reachable as <you>/<name>
+        name: String,
+        /// claude, grok or codex, run headless
+        #[arg(long, default_value = "claude")]
+        engine: String,
+        /// Any other engine: a shell command that reads the prompt on stdin and prints the answer (e.g. a Claude Code
+        /// launch on another model)
+        #[arg(long)]
+        cmd: Option<String>,
+        /// The engine's model
+        #[arg(long)]
+        model: Option<String>,
+        /// The folder it works in (default: this folder)
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Minutes between heartbeats; 0 only answers mail
+        #[arg(long, default_value_t = 20)]
+        every: u64,
+        /// Its standing goals (default: ~/.reason/network/pulse/<name>.brief.md, made on first run)
+        #[arg(long)]
+        brief: Option<String>,
+        /// Where it reports what it did on its own: a session, or a person's name for a pop-up (default: you)
+        #[arg(long)]
+        report_to: Option<String>,
+        /// People whose mail it acts on, comma separated (default: you)
+        #[arg(long, value_delimiter = ',')]
+        trust: Vec<String>,
+        /// Stop a run that takes longer than this
+        #[arg(long, default_value_t = 30)]
+        max_minutes: u64,
+        /// Handle what is waiting, or take one heartbeat now, then exit
+        #[arg(long)]
+        once: bool,
     },
     /// Run the MCP server on stdio (what agents launch)
     Mcp,
@@ -640,6 +678,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 // Busy until it listens again.
                 let _ = cli_session(&link, &id, "prompt").await;
             }
+        }
+        Cmd::Pulse { name, engine, cmd, model, cwd, every, brief, report_to, trust, max_minutes, once } => {
+            let o = pulse::Opts { name, engine, cmd, model, cwd, every, brief, report_to, trust, max_minutes, once };
+            pulse::run(link, o).await?
         }
         Cmd::Team { json: true } => {
             println!("{}", shown(&serde_json::to_string_pretty(&team_json(&link, None, false).await?)?))
