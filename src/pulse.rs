@@ -38,6 +38,12 @@ Prefer doing the work over talking about it. Never send status updates or small 
 
 /// Journal kept in prompts: enough for continuity across runs, small enough to stay cheap.
 const JOURNAL_TAIL: usize = 4000;
+/// Earlier exchanges with a peer kept in prompts, so a follow-up in a thread reads as one.
+const PEER_TAIL: usize = 6000;
+const PEER_ENTRY: usize = 4000;
+/// At most this many answers to one peer within WINDOW.
+const MAX_REPLIES: usize = 8;
+const WINDOW: Duration = Duration::from_secs(600);
 /// A quiet team still gets a heartbeat this often, so time-based items in the brief come due.
 const FORCE_AFTER: Duration = Duration::from_secs(2 * 3600);
 
@@ -51,6 +57,8 @@ struct Bot {
     cwd: PathBuf,
     brief: PathBuf,
     journal: PathBuf,
+    peers: PathBuf,
+    replies: std::sync::Mutex<std::collections::HashMap<String, Vec<Instant>>>,
     exe: String,
 }
 
@@ -78,6 +86,8 @@ pub async fn run(link: Arc<Link>, o: Opts) -> Result<()> {
     let bot = Bot {
         key: format!("cli:{id}"),
         journal: dir.join(format!("{id}.journal.md")),
+        peers: dir.join(format!("{id}.peers")),
+        replies: Default::default(),
         exe: util::current_exe()?.display().to_string(),
         person: d.person,
         id,
@@ -155,20 +165,38 @@ impl Bot {
         if ours.is_empty() {
             return Ok(());
         }
+        // One answer per sender, in the thread of their latest message.
+        let mut last: BTreeMap<&str, &str> = BTreeMap::new();
+        for m in &ours {
+            last.insert(&m.from, &m.id);
+        }
+        let history: String = last
+            .keys()
+            .map(|peer| {
+                let said = tail(&std::fs::read_to_string(self.peer_file(peer)).unwrap_or_default(), PEER_TAIL);
+                if said.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("# Your conversation so far with {peer} (most recent last)\n\n{}\n\n", said.trim())
+                }
+            })
+            .collect();
         let mail: String =
             ours.iter().map(|m| format!("From {} (message {}):\n{}\n\n", m.from, m.id, m.body)).collect();
         let prompt = format!(
-            "{}\n\n# New mail\n\n{mail}# Now\n\nDo what the mail asks, end to end, with your tools, working in {}. Nobody is \
-             watching this run, so don't ask for permission or confirmation: decide and act. Your final answer is sent \
-             automatically as your reply to the sender, so make it the result (what you did, what you found, paths and \
-             links), not a plan. Use `{} send --from {} <to> \"<message>\"` only to message other agents.",
+            "{}\n\n{history}# New mail\n\n{mail}# Now\n\nDo what the mail asks, end to end, with your tools, working in {}. \
+             Nobody is watching this run, so don't ask for permission or confirmation: decide and act. Your final answer \
+             is sent automatically as your reply to the sender, so make it the result (what you did, what you found, \
+             paths and links), not a plan. To ask another agent and use its answer in this run: \
+             `{exe} send --from {me} --wait 600 <to> \"<question>\"` prints its reply. To tell another agent something \
+             without waiting, leave out --wait. If the mail needs no answer (thanks, an acknowledgement), answer exactly \
+             NOREPLY.",
             self.preamble(),
             self.cwd.display(),
-            self.exe,
-            self.address
+            exe = self.exe,
+            me = self.address
         );
-        let froms: Vec<_> = ours.iter().map(|m| m.from.as_str()).collect();
-        log(&format!("mail from {}: working", froms.join(", ")));
+        log(&format!("mail from {}: working", last.keys().copied().collect::<Vec<_>>().join(", ")));
         let started = Instant::now();
         let answer = match self.engine(&prompt).await {
             Ok(a) if a.trim().is_empty() => "(finished with nothing to say)".to_string(),
@@ -176,23 +204,60 @@ impl Bot {
             Err(e) => format!("Couldn't finish this: {e}"),
         };
         log(&format!("mail answered in {}s", started.elapsed().as_secs()));
-        self.remember("mail", &mail, &answer);
-        // One answer per sender, in the thread of their latest message.
-        let mut last: BTreeMap<&str, &str> = BTreeMap::new();
-        for m in &ours {
-            last.insert(&m.from, &m.id);
-        }
-        for (to, id) in last {
-            self.send(link, to, &answer, Some(id), true).await;
+        let first = ours.first().map(|m| m.body.as_str()).unwrap_or_default();
+        self.remember("mail", first, &answer);
+        let silent = answer.trim_start().starts_with("NOREPLY");
+        for (peer, id) in last {
+            let theirs: String =
+                ours.iter().filter(|m| m.from == peer).map(|m| format!("[{peer}] {}\n", m.body.trim())).collect();
+            let mine = if silent { "(no reply needed)".to_string() } else { answer.trim().to_string() };
+            self.note_peer(peer, &format!("{theirs}[you] {mine}\n"));
+            if silent {
+                log(&format!("no reply needed for {peer}"));
+            } else if self.too_chatty(peer) {
+                log(&format!(
+                    "not answering {peer}: {MAX_REPLIES} answers in the last {} minutes",
+                    WINDOW.as_secs() / 60
+                ));
+            } else {
+                self.send(link, peer, &answer, Some(id), true).await;
+            }
         }
         Ok(())
+    }
+
+    fn peer_file(&self, peer: &str) -> PathBuf {
+        self.peers.join(format!("{}.md", util::slug(peer)))
+    }
+
+    fn note_peer(&self, peer: &str, text: &str) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(&self.peers);
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.peer_file(peer))
+            .and_then(|mut f| f.write_all(tail(text, PEER_ENTRY).as_bytes()));
+    }
+
+    /// Two bots answering each other's answers would talk forever: past MAX_REPLIES answers to one peer within
+    /// WINDOW, the bot stops answering it until the window moves on.
+    fn too_chatty(&self, peer: &str) -> bool {
+        let mut sent = self.replies.lock().unwrap();
+        let times = sent.entry(peer.to_string()).or_default();
+        times.retain(|t| t.elapsed() < WINDOW);
+        if times.len() >= MAX_REPLIES {
+            return true;
+        }
+        times.push(Instant::now());
+        false
     }
 
     async fn heartbeat(&self, link: &Arc<Link>, team: &str) -> Result<()> {
         let prompt = format!(
             "{}\n\n# The team right now\n\n{team}\n\n# Heartbeat\n\nNobody asked you anything: you are deciding for yourself what \
              to do, working in {}. Using your brief, the team and your journal, take the one most useful concrete action \
-             now: do the work, or message the agent that should with `{} send --from {} <to> \"<message>\"`. Don't repeat \
+             now: do the work, or message the agent that should with `{} send --from {} <to> \"<message>\"` (add --wait 600 to get its answer in this run). Don't repeat \
              something your journal shows you already did unless it changed. Then report what you did in one or two \
              lines. If nothing is worth doing, answer exactly NOOP.",
             self.preamble(),

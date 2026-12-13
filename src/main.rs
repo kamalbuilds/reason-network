@@ -163,6 +163,10 @@ enum Cmd {
         /// A text file to send with it (repeat for more): at most 10, 256 KB each, 512 KB in all
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<String>,
+        /// Wait up to this many seconds for the answer and print it (for senders that read their own mail: pulse
+        /// bots, `listen` sessions, the terminal). Other mail stays unread.
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u64>,
     },
     /// Set what the current agent session is doing (run from inside the agent's shell)
     Status {
@@ -441,6 +445,48 @@ async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Resu
     link.call(req).await
 }
 
+/// The inbox a sender reads: an agent session's key as is; a name or address (`--from bot`, `--from alice/bot`) is
+/// the command-line session of that name.
+fn inbox_key(from: &str) -> String {
+    if from.contains(':') {
+        from.to_string()
+    } else {
+        format!("cli:{}", util::slug(from.rsplit('/').next().unwrap_or(from)))
+    }
+}
+
+/// A reply to what was just sent: in its thread, or from one of its recipients.
+fn is_reply(m: &Message, sent: &SendResult) -> bool {
+    m.reply_to.as_ref().is_some_and(|r| sent.ids.contains(r)) || sent.recipients.iter().any(|r| r.address == m.from)
+}
+
+/// Waits for the answer to `sent` in `key`'s inbox, prints it, and marks only it read: other mail stays for whoever
+/// reads that inbox next (a pulse bot's own loop).
+async fn wait_replies(link: &std::sync::Arc<Link>, key: &str, sent: &SendResult, secs: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+        let i: Inbox = link.call(Request::Inbox { key: key.into(), wait_secs: left, peek: true }).await?;
+        let replies: Vec<&Message> = i.messages.iter().filter(|m| is_reply(m, sent)).collect();
+        if !replies.is_empty() {
+            for m in &replies {
+                println!("{}", shown(&format!("<reply from=\"{}\" id=\"{}\">\n{}\n</reply>", m.from, m.id, m.body)));
+            }
+            let ids = replies.iter().map(|m| m.id.clone()).collect();
+            link.call::<serde_json::Value>(Request::Delivered { key: key.into(), ids }).await?;
+            return Ok(());
+        }
+        if left == 0 {
+            println!("No answer in {secs}s; it will arrive as ordinary mail.");
+            return Ok(());
+        }
+        // Other mail is waiting, so the inbox answers at once: poll instead of spinning.
+        if !i.messages.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
 /// The folder `<you>/terminal` goes by. Folders that are off are about agent sessions, not the person at the terminal:
 /// in one, theirs goes by no folder. An agent's shell there is an agent's session, and gets nothing.
 fn terminal_cwd(cwd: String, off: Option<String>, agent: bool) -> Result<String> {
@@ -484,7 +530,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 print!("{}", shown(&render::directory(&d, false, render::Paint::terminal())));
             }
         }
-        Cmd::Send { to, message, reply_to, fyi, notify, from, files, purpose } => {
+        Cmd::Send { to, message, reply_to, fyi, notify, from, files, purpose, wait } => {
             // An agent in a folder that is off sends nothing, as no session (nor its files).
             if agent_shell()
                 && let Some(why) = here_off()
@@ -527,22 +573,25 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 Ok(())
             };
             let explicit = from.is_some();
-            let r: SendResult = match from.or_else(current_session) {
-                Some(f) => match link.call(send(f)).await {
+            let (r, sender): (SendResult, String) = match from.or_else(current_session) {
+                Some(f) => match link.call(send(f.clone())).await {
                     Err(e) if !explicit && e.to_string().contains("isn't registered") => {
                         as_terminal()?;
                         cli_session(&link, "terminal", "stop").await?;
-                        link.call(send("cli:terminal".into())).await?
+                        (link.call(send("cli:terminal".into())).await?, "cli:terminal".into())
                     }
-                    r => r?,
+                    r => (r?, f),
                 },
                 None => {
                     as_terminal()?;
                     cli_session(&link, "terminal", "stop").await?;
-                    link.call(send("cli:terminal".into())).await?
+                    (link.call(send("cli:terminal".into())).await?, "cli:terminal".into())
                 }
             };
             print!("{}", shown(&render::send_result(&r)));
+            if let Some(secs) = wait {
+                wait_replies(&link, &inbox_key(&sender), &r, secs).await?;
+            }
         }
         Cmd::Status { doing, name } => {
             let Some(key) = current_session() else {
