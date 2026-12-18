@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.reason-network.muse-wake</string>
+<key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>-I</string><string>/Users/kamal/.reason/network/muse-wake.py</string></array>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>/Users/kamal</string><key>MUSE_WAKE_POLL</key><string>30</string><key>MUSE_WAKE_HEARTBEAT</key><string>1800</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>60</integer>
+<key>StandardOutPath</key><string>/Users/kamal/.reason/network/muse-wake.log</string><key>StandardErrorPath</key><string>/Users/kamal/.reason/network/muse-wake.log</string>
+</dict></plist>
